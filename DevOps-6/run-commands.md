@@ -1,29 +1,26 @@
-# DEVOPS-6: Shlink Multi-Service Deployment (Plain Docker / Podman)
+# DEVOPS-6: Shlink Multi-Service Deployment (Plain Docker)
 
-All commands use **dummy secrets only** (`dev-only-password`, `intern-dev-api-key-0001`) and pinned image tags.  
-*(Note: On the Linux VM, `d` is aliased to `podman`.)*
+All commands use **`docker` only**, **dummy secrets only** (`dev-only-password`, `intern-dev-api-key-0001`), and **pinned image tags**.
 
 ---
 
-## 1. Create User-Defined Network & Start All Four Containers
+## 1. Create Network, Named Volume & Start Containers
 
 ```bash
-# 0. Create the user-defined network
-d network create shlink-net
+docker network create shlink-net
+docker volume create shlink-db-data
 
-# 1. PostgreSQL (internal only, no -p)
-d run -d --name shlink-db --network shlink-net \
+docker run -d --name shlink-db --network shlink-net \
+  -v shlink-db-data:/var/lib/postgresql/data \
   -e POSTGRES_DB=shlink \
   -e POSTGRES_USER=shlink \
   -e POSTGRES_PASSWORD=dev-only-password \
   postgres:16-alpine
 
-# 2. Redis (internal only, no -p)
-d run -d --name shlink-redis --network shlink-net \
+docker run -d --name shlink-redis --network shlink-net \
   redis:7-alpine
 
-# 3. Shlink backend API (published on 8080)
-d run -d --name shlink --network shlink-net -p 8080:8080 \
+docker run -d --name shlink --network shlink-net -p 8080:8080 \
   -e DEFAULT_DOMAIN=localhost:8080 \
   -e IS_HTTPS_ENABLED=false \
   -e DB_DRIVER=postgres \
@@ -36,47 +33,31 @@ d run -d --name shlink --network shlink-net -p 8080:8080 \
   -e INITIAL_API_KEY=intern-dev-api-key-0001 \
   shlinkio/shlink:5.1.6
 
-# 4. Shlink Web Client (published on 8000 -> container 8080, no env vars)
-d run -d --name shlink-web --network shlink-net -p 8000:8080 \
+docker run -d --name shlink-web --network shlink-net -p 8000:8080 \
   shlinkio/shlink-web-client:4.8.1
+
+docker logs shlink --tail 15
 ```
 
 ---
 
-## 2. Self-Test: DNS Proof (`shlink-net` vs. Default Network)
+## 2. Self-Test: Ports, Web Client (8000) & DNS Proof (`busybox:1.36`)
 
 ```bash
-d run --rm --network shlink-net busybox nslookup shlink-db
-d run busybox nslookup shlink-db
+docker network inspect shlink-net --format "{{range .Containers}}{{.Name}} ({{.IPv4Address}}){{println}}{{end}}"
+docker port shlink-db
+docker port shlink-redis
+curl -sI http://localhost:8000 | head -n 5
+docker run --rm --network shlink-net busybox:1.36 nslookup shlink-db
+docker run --rm busybox:1.36 nslookup shlink-db
 ```
 
-### Observed Output
-
-```text
-[root@localhost ahmad]# d run --rm --network shlink-net busybox nslookup shlink-db
-Server:         10.89.0.1
-Address:        10.89.0.1:53
-
-Non-authoritative answer:
-Name:   shlink-db.dns.podman
-Address: 10.89.0.5
-
-Non-authoritative answer:
-
-** server can't find shlink-db.localdomain: NXDOMAIN
-
-*** Can't find shlink-db.localdomain: No answer
-
-[root@localhost ahmad]# d run busybox nslookup shlink-db
-Server:         192.168.10.2
-Address:        192.168.10.2:53
-
-** server can't find shlink-db.localdomain: NXDOMAIN
-
-*** Can't find shlink-db.localdomain: No answer
-```
-
-*(Port checks for DB and Redis: `d port shlink-db` and `d port shlink-redis` produce no output because neither container publishes host ports.)*
+**Expected results:**
+* `docker network inspect shlink-net` lists all four containers (`shlink-db`, `shlink-redis`, `shlink`, `shlink-web`).
+* `docker port shlink-db` and `docker port shlink-redis` print nothing (no published host ports).
+* `curl -sI http://localhost:8000 | head -n 5` returns `HTTP/1.1 200 OK` from `shlink-web`.
+* `busybox:1.36 nslookup shlink-db` on `shlink-net` resolves `shlink-db` via Docker's embedded DNS (`127.0.0.11`).
+* `busybox:1.36 nslookup shlink-db` on the default `bridge` fails (`Can't find shlink-db: No answer`).
 
 ---
 
@@ -91,92 +72,67 @@ curl -s -X POST $H/rest/v3/short-urls \
   -H "X-Api-Key: $KEY" -H "Content-Type: application/json" \
   -d '{"longUrl":"https://example.com","customSlug":"smoke"}'
 curl -s -o /dev/null -w "%{http_code} %{redirect_url}\n" $H/smoke
+sleep 2
 curl -s -H "X-Api-Key: $KEY" $H/rest/v3/short-urls/smoke/visits
 ```
 
-### Observed Output
-
-```text
-[root@localhost ahmad]# curl -s $H/rest/health
-{"status":"pass","version":"5.1.6","links":{"about":"https://shlink.io","project":"https://github.com/shlinkio/shlink"}}
-
-[root@localhost ahmad]# curl -s -X POST $H/rest/v3/short-urls \
-  -H "X-Api-Key: $KEY" -H "Content-Type: application/json" \
-  -d '{"longUrl":"https://example.com","customSlug":"smoke"}'
-{"shortUrl":"http://localhost:8080/smoke","shortCode":"smoke","longUrl":"https://example.com","dateCreated":"2026-12-12T15:25:30+00:00","tags":[],"meta":{"validSince":null,"validUntil":null,"maxVisits":null},"domain":null,"title":"Example Domain","crawlable":false,"forwardQuery":true,"visitsSummary":{"total":0,"nonBots":0,"bots":0},"hasRedirectRules":false}
-
-[root@localhost ahmad]# curl -s -o /dev/null -w "%{http_code} %{redirect_url}\n" $H/smoke
-302 https://example.com/
-
-[root@localhost ahmad]# curl -s -H "X-Api-Key: $KEY" $H/rest/v3/short-urls/smoke/visits
-{"visits":{"data":[{"referer":"","date":"2026-12-12T15:25:39+00:00","userAgent":"curl/7.76.1","visitLocation":null,"potentialBot":true,"visitedUrl":"http://localhost:8080/smoke","redirectUrl":"https://example.com"}],"pagination":{"currentPage":1,"pagesCount":1,"itemsPerPage":1,"itemsInCurrentPage":1,"totalItems":1}}}
-```
+**Expected results:**
+* `/rest/health` returns `{"status":"pass","version":"5.1.6",...}`.
+* `POST /rest/v3/short-urls` returns JSON with `"shortCode":"smoke"`.
+* `GET /smoke` returns `302 https://example.com/`.
+* `GET /rest/v3/short-urls/smoke/visits` returns `"totalItems":1` (or higher).
 
 ---
 
 ## 4. Failure Case: Stop & Restart Database
 
 ```bash
-d stop shlink-db
-curl -s -w "\nHTTP %{http_code}\n" http://localhost:8080/rest/health
+docker stop shlink-db
+curl -s -w "\nHTTP %{http_code}\n" $H/rest/health
 docker logs shlink --tail 15
-```
-
-### Observed Output
-
-```text
-[root@localhost ahmad]# d stop shlink-db
-shlink-db
-
-[root@localhost ahmad]# curl -s -w "\nHTTP %{http_code}\n" http://localhost:8080/rest/health
-{"status":"fail","version":"5.1.6","links":{"about":"https://shlink.io","project":"https://github.com/shlinkio/shlink"}}
-HTTP 503
-
-[root@localhost ahmad]# docker logs shlink --tail 15
-Initializing database if needed... Success!
-Updating database... Success!
-Generating proxies... Success!
-Clearing entities cache... Success!
-Creating first API key... Success!
-
-1797084416198216642     debug   rpc     plugin was started      {"address": "tcp://127.0.0.1:6001", "list of the plugins with RPC methods:": ["informer", "lock", "jobs", "resetter", "app"]}
-2026-12-12T14:06:56+0000        DEBUG   jobs            initializing driver     {"pipeline": "shlink", "driver": "memory"}
-2026-12-12T14:06:56+0000        DEBUG   jobs            driver ready    {"pipeline": "shlink", "driver": "memory", "start": "2026-12-12T14:06:56+0000", "elapsed": 1}
-1797084416200285416     debug   memory  pipeline was started    {"driver": "memory", "pipeline": "shlink", "start": "2026-12-12 14:06:56.200282269 +0000 UTC", "elapsed": "9.599µs"}
-[INFO] RoadRunner server started; version: 2025.1.15, buildtime: 2026-06-17T16:05:22+0000
-2026-12-12T15:25:30+0000        INFO    server          [2026-12-12T15:25:30.824073+00:00] [e57a826e-8181-430b-b53a-56741e4353a9] Access.INFO - POST /rest/v3/short-urls 200 359
-2026-12-12T15:25:39+0000        INFO    server          [2026-12-12T15:25:39.431919+00:00] [ee3ef308-b13b-41b9-98ce-863112e9c056] Shlink.WARNING - Tried to geolocate IP address, but a GeoLite2 db was not found.
-2026-12-12T15:25:39+0000        INFO    server          [2026-12-12T15:25:39.612571+00:00] [ee3ef308-b13b-41b9-98ce-863112e9c056] Access.INFO - GET /smoke 302 0
-2026-12-12T15:26:06+0000        INFO    server          [2026-12-12T15:26:06.665584+00:00] [4778ab63-7d1d-42a5-9e96-b2b1c59c9bf6] Access.INFO - GET /rest/v3/short-urls/smoke/visits 200 318
-```
-
-Restart the database and confirm recovery:
-
-```bash
 docker start shlink-db
 sleep 3
-curl -s -w "\nHTTP %{http_code}\n" http://localhost:8080/rest/health
+curl -s -w "\nHTTP %{http_code}\n" $H/rest/health
 ```
 
-### Observed Recovery Output
-
-```text
-[root@localhost ahmad]# docker start shlink-db
-shlink-db
-[root@localhost ahmad]# sleep 3
-[root@localhost ahmad]# curl -s -w "\nHTTP %{http_code}\n" http://localhost:8080/rest/health
-{"status":"pass","version":"5.1.6","links":{"about":"https://shlink.io","project":"https://github.com/shlinkio/shlink"}}
-HTTP 200
-```
+**Expected results:**
+* While `shlink-db` is stopped, `/rest/health` returns `{"status":"fail","version":"5.1.6",...}` and `HTTP 503`.
+* After `docker start shlink-db`, `/rest/health` returns `{"status":"pass","version":"5.1.6",...}` and `HTTP 200`.
 
 ---
 
-## 5. Clean Up
+## 5. Persistence Test (S5): Remove & Recreate `shlink-db`
 
 ```bash
-d rm -f shlink-web shlink shlink-redis shlink-db
-d container prune -f
-d network rm shlink-net
-d ps -a
-d network ls
+docker rm -f shlink-db
+docker run -d --name shlink-db --network shlink-net \
+  -v shlink-db-data:/var/lib/postgresql/data \
+  -e POSTGRES_DB=shlink \
+  -e POSTGRES_USER=shlink \
+  -e POSTGRES_PASSWORD=dev-only-password \
+  postgres:16-alpine
+sleep 3
+
+curl -s -w "\nHTTP %{http_code}\n" $H/rest/health
+curl -s -o /dev/null -w "%{http_code} %{redirect_url}\n" $H/smoke
+curl -s -H "X-Api-Key: $KEY" $H/rest/v3/short-urls/smoke/visits
+```
+
+**Expected results:**
+* Because `shlink-db` mounts the named volume `shlink-db-data`, removing and recreating the container does **not** lose data.
+* `/rest/health` returns `HTTP 200` (`"status":"pass"`).
+* `GET /smoke` still returns `302 https://example.com/`.
+* `GET /rest/v3/short-urls/smoke/visits` still returns `"totalItems":1` (or higher).
+
+---
+
+## 6. Clean Up
+
+```bash
+docker rm -f shlink-web shlink shlink-redis shlink-db
+docker network rm shlink-net
+docker volume rm shlink-db-data
+docker ps -a
+docker network ls
+docker volume ls
 ```
